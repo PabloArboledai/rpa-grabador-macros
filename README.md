@@ -97,3 +97,6 @@ scripts/build-cloud.sh          build nube genérico
 kaggle/build_kernel.py          alternativa Kaggle
 docs/ARQUITECTURA.md            diagrama Mermaid + tabla de flavors
 ```
+
+## Grabador en la nube
+Integrado en https://grabador.civer.cloud/ (8 automatizaciones RPA visibles en `/api/workflows`). Detalle, dónde vive el servidor y reversión: [docs/GRABADOR-CIVER-CLOUD.md](docs/GRABADOR-CIVER-CLOUD.md).
