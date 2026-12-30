@@ -1,0 +1,57 @@
+name: Build Grabador Macros RPA (una app por agente)
+
+# Compila en nube, nunca en máquinas locales de Rubén (patrón Dashboarr 2026-12-16).
+on:
+  workflow_dispatch:
+  push:
+    branches: ["main", "rpa/**"]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        flavor: [rubencito, ricardito, estebitan, nubecita, planets, felipito]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Java 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Gradle 8.9 + generar wrapper (la VM de origen no tiene JDK)
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Generar gradlew si falta
+        run: |
+          if [ ! -f gradlew ]; then gradle wrapper --gradle-version 8.9; fi
+          chmod +x gradlew
+          ./gradlew --version
+
+      - name: Android SDK 34
+        uses: android-actions/setup-android@v3
+
+      - name: Compilar APK debug del agente ${{ matrix.flavor }}
+        run: |
+          FLAVOR="${{ matrix.flavor }}"
+          TASK="assemble$(echo "$FLAVOR" | sed 's/./\U&/')Debug"
+          ./gradlew ":app:$TASK" --stacktrace
+
+      - name: Hash y nombre final
+        run: |
+          mkdir -p dist
+          APK=$(find app/build/outputs/apk -name "*.apk" | head -1)
+          cp "$APK" "dist/grabador-macros-${{ matrix.flavor }}-debug.apk"
+          cd dist && sha256sum *.apk | tee SHA256SUMS.txt && ls -l
+
+      - name: Subir artefacto
+        uses: actions/upload-artifact@v4
+        with:
+          name: grabador-macros-${{ matrix.flavor }}
+          path: dist/
+          if-no-files-found: error

@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- app_name lo inyecta cada product flavor vía resValue -->
+    <string name="accessibility_description">Graba y reproduce macros de toques y gestos, y localiza texto en pantalla con ML Kit para tocarlo. Solo actúa cuando tú grabas o reproduces una macro.</string>
+</resources>
