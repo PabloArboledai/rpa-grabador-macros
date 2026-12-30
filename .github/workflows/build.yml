@@ -1,0 +1,185 @@
+name: Build Grabador Macros RPA (release firmado, una app por agente)
+
+# Carril B (nube) 2026-12-30 — listo para copiar a .github/workflows/build.yml
+# del repo PabloArboledai/rpa-grabador-macros (privado, creado por carril A).
+# Patrón Dashboarr 2026-12-16: compilar SOLO en GitHub Actions, nunca en
+# máquinas locales de Rubén. Firma: keystore propio de Rubén vía Actions
+# secrets (ver nube/NUBE.md §Firma). Sin secrets, el APK release queda
+# SIN FIRMAR y se nombra *-unsigned.apk (nunca se disfraza de firmado).
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_type:
+        description: "release (firmado si hay secrets) o debug"
+        type: choice
+        options: [release, debug]
+        default: release
+      publish_release:
+        description: "Publicar GitHub Release con los 6 APK + SHA256SUMS"
+        type: boolean
+        default: true
+      release_tag:
+        description: "Tag del release (vacío = rpa-v<versionName>-<fecha>)"
+        type: string
+        default: ""
+  push:
+    branches: ["main", "rpa/**"]
+    paths:
+      - "app/**"
+      - "build.gradle.kts"
+      - "settings.gradle.kts"
+      - "gradle.properties"
+      - ".github/workflows/**"
+
+permissions:
+  contents: write # solo para crear el Release; el build no escribe en el repo
+
+concurrency:
+  group: build-rpa-${{ github.ref }}
+  cancel-in-progress: false # nunca cancelar un build en curso
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        flavor: [rubencito, ricardito, estebitan, nubecita, planets, felipito]
+    env:
+      BUILD_TYPE: ${{ inputs.build_type || 'release' }}
+      # Secrets de firma (mismos nombres que el fork Dashboarr). Solo nombres;
+      # los valores viven en Actions secrets, jamás en el repo ni en logs.
+      RUBEN_KEYSTORE_BASE64: ${{ secrets.RUBEN_KEYSTORE_BASE64 }}
+      RUBEN_KEYSTORE_PASSWORD: ${{ secrets.RUBEN_KEYSTORE_PASSWORD }}
+      RUBEN_KEY_ALIAS: ${{ secrets.RUBEN_KEY_ALIAS || 'dashboarr-ruben' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Java 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+
+      - name: Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Generar gradlew si falta (la VM de origen no tiene JDK)
+        run: |
+          if [ ! -f gradlew ]; then gradle wrapper --gradle-version 8.9; fi
+          chmod +x gradlew
+          ./gradlew --version
+
+      # ubuntu-latest ya trae Android SDK preinstalado (así compiló Dashboarr
+      # sin setup-android). OJO 2026-12-30: android-actions/setup-android@v3
+      # falló en el run 52733261385 (step "Android SDK 34", 6/6 jobs); por eso
+      # aquí se usa el SDK del runner + sdkmanager solo para lo que falte.
+      - name: Android SDK 34 + build-tools (zipalign/apksigner)
+        run: |
+          set -euo pipefail
+          echo "ANDROID_HOME=${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          SDKMANAGER="$(command -v sdkmanager || find "${ANDROID_HOME:-$ANDROID_SDK_ROOT}/cmdline-tools" -name sdkmanager -type f | sort -V | tail -1)"
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" "platforms;android-34" "build-tools;34.0.0"
+          ls "${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools"
+
+      - name: Compilar APK ${{ env.BUILD_TYPE }} del agente ${{ matrix.flavor }}
+        run: |
+          FLAVOR="${{ matrix.flavor }}"
+          CAP="$(echo "$FLAVOR" | sed 's/./\U&/')"
+          TYPE_CAP="$(echo "$BUILD_TYPE" | sed 's/./\U&/')"
+          ./gradlew ":app:assemble${CAP}${TYPE_CAP}" --stacktrace
+
+      - name: Firmar release con keystore de Rubén (si hay secrets)
+        if: env.BUILD_TYPE == 'release'
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          APK="$(find app/build/outputs/apk -name '*-release-unsigned.apk' | head -1)"
+          test -n "$APK" || { echo "::error::No se encontró APK release-unsigned"; exit 1; }
+          OUT="dist/grabador-macros-${{ matrix.flavor }}-release.apk"
+          if [ -z "${RUBEN_KEYSTORE_BASE64:-}" ] || [ -z "${RUBEN_KEYSTORE_PASSWORD:-}" ]; then
+            echo "::warning::Sin secrets de firma: se sube APK SIN FIRMAR (no instalable tal cual)."
+            cp "$APK" "dist/grabador-macros-${{ matrix.flavor }}-release-unsigned.apk"
+            exit 0
+          fi
+          BT="$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -1)"
+          printf '%s' "$RUBEN_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/ruben.keystore"
+          chmod 600 "$RUNNER_TEMP/ruben.keystore"
+          "$BT/zipalign" -f -p 4 "$APK" "$RUNNER_TEMP/aligned.apk"
+          "$BT/apksigner" sign \
+            --ks "$RUNNER_TEMP/ruben.keystore" \
+            --ks-key-alias "$RUBEN_KEY_ALIAS" \
+            --ks-pass env:RUBEN_KEYSTORE_PASSWORD \
+            --key-pass env:RUBEN_KEYSTORE_PASSWORD \
+            --out "$OUT" "$RUNNER_TEMP/aligned.apk"
+          "$BT/apksigner" verify --verbose --print-certs "$OUT" | head -20
+          rm -f "$RUNNER_TEMP/ruben.keystore" "$RUNNER_TEMP/aligned.apk"
+
+      - name: Empaquetar debug / hash sha256
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          if [ "$BUILD_TYPE" = "debug" ]; then
+            APK="$(find app/build/outputs/apk -name '*-debug.apk' | head -1)"
+            test -n "$APK" || { echo "::error::No se encontró APK debug"; exit 1; }
+            cp "$APK" "dist/grabador-macros-${{ matrix.flavor }}-debug.apk"
+          fi
+          cd dist && sha256sum *.apk | tee "SHA256-${{ matrix.flavor }}.txt" && ls -l
+
+      - name: Subir artefacto del agente
+        uses: actions/upload-artifact@v4
+        with:
+          name: grabador-macros-${{ matrix.flavor }}-${{ env.BUILD_TYPE }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    needs: build
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      inputs.publish_release &&
+      inputs.build_type == 'release'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Descargar los 6 artefactos
+        uses: actions/download-artifact@v4
+        with:
+          pattern: grabador-macros-*-release
+          path: dist
+          merge-multiple: true
+
+      - name: SHA256SUMS conjunto + tag
+        id: meta
+        run: |
+          set -euo pipefail
+          cd dist
+          rm -f SHA256-*.txt
+          sha256sum *.apk | tee SHA256SUMS.txt
+          ls -l
+          if ls *-unsigned.apk >/dev/null 2>&1; then
+            echo "::warning::Hay APK sin firmar en el release (faltan secrets de firma)."
+          fi
+          TAG="${{ inputs.release_tag }}"
+          if [ -z "$TAG" ]; then TAG="rpa-$(date -u +%Y%m%d-%H%M%S)"; fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Publicar GitHub Release (APK + sha256)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${{ steps.meta.outputs.tag }}" dist/*.apk dist/SHA256SUMS.txt \
+            --repo "${{ github.repository }}" \
+            --title "Grabador Macros RPA ${{ steps.meta.outputs.tag }}" \
+            --notes "APK por agente (rubencito, ricardito, estebitan, nubecita, planets, felipito) compilados en GitHub Actions. Verificación: sha256sum -c SHA256SUMS.txt"
+          gh release view "${{ steps.meta.outputs.tag }}" --repo "${{ github.repository }}" --json url,assets \
+            --jq '{url, assets: [.assets[] | {name, size, digest}]}'
