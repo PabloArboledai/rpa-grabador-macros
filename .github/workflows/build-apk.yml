@@ -35,6 +35,9 @@ jobs:
 
       - name: Android SDK 34
         uses: android-actions/setup-android@v3
+        with:
+          # Sin esto instala el paquete obsoleto 'tools' y sdkmanager falla (run 52734220314)
+          packages: "platform-tools platforms;android-34 build-tools;34.0.0"
 
       - name: Compilar APK debug del agente ${{ matrix.flavor }}
         run: |
